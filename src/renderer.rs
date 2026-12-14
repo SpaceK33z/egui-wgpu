@@ -1,4 +1,5 @@
-use std::{borrow::Cow, num::NonZeroU64, ops::Range};
+use core::{num::NonZeroU64, ops::Range};
+use std::borrow::Cow;
 
 use ahash::HashMap;
 use bytemuck::Zeroable as _;
@@ -120,6 +121,7 @@ pub trait CallbackTrait: Send + Sync {
 }
 
 /// Information about the screen used for rendering.
+#[derive(Clone, Copy)]
 pub struct ScreenDescriptor {
     /// Size of the window in physical pixels.
     pub size_in_pixels: [u32; 2],
@@ -236,6 +238,10 @@ impl Default for RendererOptions {
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
 
+    /// Draws [`Primitive::Clear`]: overwrites the pixels inside the scissor rect with transparent
+    /// black, without blending.
+    clear_pipeline: wgpu::RenderPipeline,
+
     index_buffer: SlicedBuffer,
     vertex_buffer: SlicedBuffer,
 
@@ -243,6 +249,11 @@ pub struct Renderer {
     previous_uniform_buffer_content: UniformBuffer,
     uniform_bind_group: wgpu::BindGroup,
     texture_bind_group_layout: wgpu::BindGroupLayout,
+
+    /// Uniform buffers each holding a single `u32` of texture flags
+    /// (see [`texture_flags`]), indexed by that flag value.
+    /// Read by the shader when `predictable_texture_filtering` is on.
+    texture_flag_buffers: [wgpu::Buffer; NUM_TEXTURE_FLAGS],
 
     /// Map of egui texture IDs to textures and their associated bindgroups (texture view +
     /// sampler). The texture may be None if the `TextureId` is just a handle to a user-provided
@@ -299,7 +310,9 @@ impl Renderer {
                     visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(std::mem::size_of::<UniformBuffer>() as _),
+                        min_binding_size: NonZeroU64::new(
+                            core::mem::size_of::<UniformBuffer>() as _
+                        ),
                         ty: wgpu::BufferBindingType::Uniform,
                     },
                     count: None,
@@ -344,9 +357,30 @@ impl Renderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(
+                                (core::mem::size_of::<u32>() * 4) as _,
+                            ),
+                            ty: wgpu::BufferBindingType::Uniform,
+                        },
+                        count: None,
+                    },
                 ],
             })
         };
+
+        let texture_flag_buffers = core::array::from_fn::<_, NUM_TEXTURE_FLAGS, _>(|flag| {
+            let flag = flag as u32;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("egui_texture_flags_{flag}")),
+                contents: bytemuck::bytes_of(&[flag, 0, 0, 0]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("egui_pipeline_layout"),
@@ -433,13 +467,64 @@ impl Renderer {
         )
         };
 
+        let clear_pipeline = {
+            profiling::scope!("create_clear_pipeline");
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("egui_clear"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("clear.wgsl"))),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("egui_clear_pipeline_layout"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("egui_clear_pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    entry_point: Some("vs_main"),
+                    module: &module,
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: options
+                    .depth_stencil_format
+                    .map(|format| wgpu::DepthStencilState {
+                        format,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                multisample: wgpu::MultisampleState {
+                    alpha_to_coverage_enabled: false,
+                    count: options.msaa_samples.max(1),
+                    mask: !0,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: output_color_format,
+                        blend: None, // Overwrite the target instead of blending with it.
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
         const VERTEX_BUFFER_START_CAPACITY: wgpu::BufferAddress =
-            (std::mem::size_of::<Vertex>() * 1024) as _;
+            (core::mem::size_of::<Vertex>() * 1024) as _;
         const INDEX_BUFFER_START_CAPACITY: wgpu::BufferAddress =
-            (std::mem::size_of::<u32>() * 1024 * 3) as _;
+            (core::mem::size_of::<u32>() * 1024 * 3) as _;
 
         Self {
             pipeline,
+            clear_pipeline,
             vertex_buffer: SlicedBuffer {
                 buffer: create_vertex_buffer(device, VERTEX_BUFFER_START_CAPACITY),
                 slices: Vec::with_capacity(64),
@@ -455,6 +540,7 @@ impl Renderer {
             previous_uniform_buffer_content: UniformBuffer::zeroed(),
             uniform_bind_group,
             texture_bind_group_layout,
+            texture_flag_buffers,
             textures: HashMap::default(),
             next_user_texture_id: 0,
             samplers: HashMap::default(),
@@ -597,6 +683,19 @@ impl Renderer {
                         cbfn.0.paint(info, render_pass, &self.callback_resources);
                     }
                 }
+                Primitive::Clear(rect) => {
+                    let rect = ScissorRect::new(
+                        &clip_rect.intersect(*rect),
+                        pixels_per_point,
+                        size_in_pixels,
+                    );
+                    if rect.width > 0 && rect.height > 0 {
+                        render_pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
+                        render_pass.set_pipeline(&self.clear_pipeline);
+                        render_pass.draw(0..3, 0..1);
+                        needs_reset = true;
+                    }
+                }
             }
         }
 
@@ -622,17 +721,9 @@ impl Renderer {
             depth_or_array_layers: 1,
         };
 
-        let data_color32 = match &image_delta.image {
-            epaint::ImageData::Color(image) => {
-                assert_eq!(
-                    width as usize * height as usize,
-                    image.pixels.len(),
-                    "Mismatch between texture size and texel count"
-                );
-                Cow::Borrowed(&image.pixels)
-            }
+        let data_bytes: &[u8] = match &image_delta.image {
+            epaint::ImageData::Color(image) => bytemuck::cast_slice(image.pixels()),
         };
-        let data_bytes: &[u8] = bytemuck::cast_slice(data_color32.as_slice());
 
         let queue_write_data_to_texture = |texture, origin| {
             profiling::scope!("write_texture");
@@ -706,6 +797,9 @@ impl Renderer {
         };
 
         let bind_group = bind_group.unwrap_or_else(|| {
+            let nearest =
+                image_delta.options.magnification == epaint::textures::TextureFilter::Nearest;
+            let wrap_mode = wrap_mode_flag(image_delta.options.wrap_mode);
             let sampler = self
                 .samplers
                 .entry(image_delta.options)
@@ -723,6 +817,11 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)]
+                            .as_entire_binding(),
                     },
                 ],
             })
@@ -826,6 +925,8 @@ impl Renderer {
     ) -> epaint::TextureId {
         profiling::function_scope!();
 
+        let nearest = sampler_descriptor.mag_filter == wgpu::FilterMode::Nearest;
+        let wrap_mode = address_mode_wrap_flag(sampler_descriptor.address_mode_u);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -842,6 +943,11 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)]
+                        .as_entire_binding(),
                 },
             ],
         });
@@ -882,6 +988,8 @@ impl Renderer {
             .get_mut(&id)
             .expect("Tried to update a texture that has not been allocated yet.");
 
+        let nearest = sampler_descriptor.mag_filter == wgpu::FilterMode::Nearest;
+        let wrap_mode = address_mode_wrap_flag(sampler_descriptor.address_mode_u);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -898,6 +1006,11 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)]
+                        .as_entire_binding(),
                 },
             ],
         });
@@ -953,6 +1066,7 @@ impl Renderer {
                         }
                         acc
                     }
+                    Primitive::Clear(_) => acc,
                 }
             })
         };
@@ -962,7 +1076,7 @@ impl Renderer {
 
             self.index_buffer.slices.clear();
 
-            let required_index_buffer_size = (std::mem::size_of::<u32>() * index_count) as u64;
+            let required_index_buffer_size = (core::mem::size_of::<u32>() * index_count) as u64;
             if self.index_buffer.capacity < required_index_buffer_size {
                 // Resize index buffer if needed.
                 self.index_buffer.capacity =
@@ -970,44 +1084,34 @@ impl Renderer {
                 self.index_buffer.buffer = create_index_buffer(device, self.index_buffer.capacity);
             }
 
-            match queue.write_buffer_with(
+            let index_buffer_staging = queue.write_buffer_with(
                 &self.index_buffer.buffer,
                 0,
                 #[expect(clippy::unwrap_used)] // Checked above
                 NonZeroU64::new(required_index_buffer_size).unwrap(),
-            ) {
-                Some(mut index_buffer_staging) => {
-                    let mut index_offset = 0;
-                    for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-                        match primitive {
-                            Primitive::Mesh(mesh) => {
-                                let size = mesh.indices.len() * std::mem::size_of::<u32>();
-                                let slice = index_offset..(size + index_offset);
-                                index_buffer_staging
-                                    .slice(slice.clone())
-                                    .copy_from_slice(bytemuck::cast_slice(&mesh.indices));
-                                self.index_buffer.slices.push(slice);
-                                index_offset += size;
-                            }
-                            Primitive::Callback(_) => {}
-                        }
+            );
+
+            let Some(mut index_buffer_staging) = index_buffer_staging else {
+                panic!(
+                    "Failed to create staging buffer for index data. Index count: {index_count}. Required index buffer size: {required_index_buffer_size}. Actual size {} and capacity: {} (bytes)",
+                    self.index_buffer.buffer.size(),
+                    self.index_buffer.capacity
+                );
+            };
+
+            let mut index_offset = 0;
+            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+                match primitive {
+                    Primitive::Mesh(mesh) => {
+                        let size = mesh.indices.len() * core::mem::size_of::<u32>();
+                        let slice = index_offset..(size + index_offset);
+                        index_buffer_staging
+                            .slice(slice.clone())
+                            .copy_from_slice(bytemuck::cast_slice(&mesh.indices));
+                        self.index_buffer.slices.push(slice);
+                        index_offset += size;
                     }
-                }
-                None => {
-                    // Some drivers refuse the staging handout even when the
-                    // buffer has plenty of capacity (seen on Windows integrated
-                    // GPUs and after device loss, egui#8265). Fall back to a
-                    // plain queue write instead of aborting the process; write
-                    // failures surface through the device's uncaptured-error
-                    // handler, which egui-wgpu installs as a logger.
-                    log::warn!(
-                        "Failed to create staging buffer for index data. Falling back to Queue::write_buffer. Index count: {index_count}. Required index buffer size: {required_index_buffer_size}. Actual size {} and capacity: {} (bytes)",
-                        self.index_buffer.buffer.size(),
-                        self.index_buffer.capacity
-                    );
-                    let (data, slices) = collect_index_data(paint_jobs);
-                    self.index_buffer.slices = slices;
-                    queue.write_buffer(&self.index_buffer.buffer, 0, &data);
+                    Primitive::Callback(_) | Primitive::Clear(_) => {}
                 }
             }
         }
@@ -1016,7 +1120,8 @@ impl Renderer {
 
             self.vertex_buffer.slices.clear();
 
-            let required_vertex_buffer_size = (std::mem::size_of::<Vertex>() * vertex_count) as u64;
+            let required_vertex_buffer_size =
+                (core::mem::size_of::<Vertex>() * vertex_count) as u64;
             if self.vertex_buffer.capacity < required_vertex_buffer_size {
                 // Resize vertex buffer if needed.
                 self.vertex_buffer.capacity =
@@ -1025,39 +1130,34 @@ impl Renderer {
                     create_vertex_buffer(device, self.vertex_buffer.capacity);
             }
 
-            match queue.write_buffer_with(
+            let vertex_buffer_staging = queue.write_buffer_with(
                 &self.vertex_buffer.buffer,
                 0,
                 #[expect(clippy::unwrap_used)] // Checked above
                 NonZeroU64::new(required_vertex_buffer_size).unwrap(),
-            ) {
-                Some(mut vertex_buffer_staging) => {
-                    let mut vertex_offset = 0;
-                    for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-                        match primitive {
-                            Primitive::Mesh(mesh) => {
-                                let size = mesh.vertices.len() * std::mem::size_of::<Vertex>();
-                                let slice = vertex_offset..(size + vertex_offset);
-                                vertex_buffer_staging
-                                    .slice(slice.clone())
-                                    .copy_from_slice(bytemuck::cast_slice(&mesh.vertices));
-                                self.vertex_buffer.slices.push(slice);
-                                vertex_offset += size;
-                            }
-                            Primitive::Callback(_) => {}
-                        }
+            );
+
+            let Some(mut vertex_buffer_staging) = vertex_buffer_staging else {
+                panic!(
+                    "Failed to create staging buffer for vertex data. Vertex count: {vertex_count}. Required vertex buffer size: {required_vertex_buffer_size}. Actual size {} and capacity: {} (bytes)",
+                    self.vertex_buffer.buffer.size(),
+                    self.vertex_buffer.capacity
+                );
+            };
+
+            let mut vertex_offset = 0;
+            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+                match primitive {
+                    Primitive::Mesh(mesh) => {
+                        let size = mesh.vertices.len() * core::mem::size_of::<Vertex>();
+                        let slice = vertex_offset..(size + vertex_offset);
+                        vertex_buffer_staging
+                            .slice(slice.clone())
+                            .copy_from_slice(bytemuck::cast_slice(&mesh.vertices));
+                        self.vertex_buffer.slices.push(slice);
+                        vertex_offset += size;
                     }
-                }
-                None => {
-                    // Vertex-data counterpart of the index-data fallback above.
-                    log::warn!(
-                        "Failed to create staging buffer for vertex data. Falling back to Queue::write_buffer. Vertex count: {vertex_count}. Required vertex buffer size: {required_vertex_buffer_size}. Actual size {} and capacity: {} (bytes)",
-                        self.vertex_buffer.buffer.size(),
-                        self.vertex_buffer.capacity
-                    );
-                    let (data, slices) = collect_vertex_data(paint_jobs);
-                    self.vertex_buffer.slices = slices;
-                    queue.write_buffer(&self.vertex_buffer.buffer, 0, &data);
+                    Primitive::Callback(_) | Primitive::Clear(_) => {}
                 }
             }
         }
@@ -1091,6 +1191,49 @@ impl Renderer {
     }
 }
 
+/// Set in bit 0 of the texture flags if the sampler uses nearest filtering.
+///
+/// Must match `TEX_FLAG_NEAREST` in `egui.wgsl`.
+const TEX_FLAG_NEAREST: u32 = 1;
+
+/// Wrap modes, stored in bits 1+ of the texture flags.
+///
+/// Must match the `WRAP_MODE_*` constants in `egui.wgsl`.
+const WRAP_MODE_CLAMP_TO_EDGE: u32 = 0;
+const WRAP_MODE_REPEAT: u32 = 1;
+const WRAP_MODE_MIRRORED_REPEAT: u32 = 2;
+
+/// Number of distinct values [`texture_flags`] can return.
+const NUM_TEXTURE_FLAGS: usize = 6;
+
+fn wrap_mode_flag(wrap_mode: epaint::textures::TextureWrapMode) -> u32 {
+    match wrap_mode {
+        epaint::textures::TextureWrapMode::ClampToEdge => WRAP_MODE_CLAMP_TO_EDGE,
+        epaint::textures::TextureWrapMode::Repeat => WRAP_MODE_REPEAT,
+        epaint::textures::TextureWrapMode::MirroredRepeat => WRAP_MODE_MIRRORED_REPEAT,
+    }
+}
+
+fn address_mode_wrap_flag(address_mode: wgpu::AddressMode) -> u32 {
+    match address_mode {
+        wgpu::AddressMode::Repeat => WRAP_MODE_REPEAT,
+        wgpu::AddressMode::MirrorRepeat => WRAP_MODE_MIRRORED_REPEAT,
+        wgpu::AddressMode::ClampToEdge | wgpu::AddressMode::ClampToBorder => {
+            WRAP_MODE_CLAMP_TO_EDGE
+        }
+    }
+}
+
+/// Index into [`Renderer::texture_flag_buffers`]: the texture flags
+/// read by the shader when `predictable_texture_filtering` is on.
+///
+/// Bit 0: [`TEX_FLAG_NEAREST`].
+/// Bits 1+: one of the `WRAP_MODE_*` constants.
+fn texture_flags(nearest: bool, wrap_mode: u32) -> usize {
+    let nearest = if nearest { TEX_FLAG_NEAREST } else { 0 };
+    (nearest | (wrap_mode << 1)) as usize
+}
+
 fn create_sampler(
     options: epaint::textures::TextureOptions,
     device: &wgpu::Device,
@@ -1118,48 +1261,6 @@ fn create_sampler(
         address_mode_v: address_mode,
         ..Default::default()
     })
-}
-
-/// Collects all mesh index data into one contiguous payload and records the
-/// per-mesh byte slices the render pass needs. Used as the fallback when
-/// `Queue::write_buffer_with` cannot hand out a staging buffer (egui#8265).
-fn collect_index_data(
-    paint_jobs: &[epaint::ClippedPrimitive],
-) -> (Vec<u8>, Vec<std::ops::Range<usize>>) {
-    let mut data = Vec::new();
-    let mut slices = Vec::new();
-    for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-        match primitive {
-            Primitive::Mesh(mesh) => {
-                let bytes = bytemuck::cast_slice(&mesh.indices);
-                let start = data.len();
-                data.extend_from_slice(bytes);
-                slices.push(start..data.len());
-            }
-            Primitive::Callback(_) => {}
-        }
-    }
-    (data, slices)
-}
-
-/// Vertex-data counterpart of [`collect_index_data`].
-fn collect_vertex_data(
-    paint_jobs: &[epaint::ClippedPrimitive],
-) -> (Vec<u8>, Vec<std::ops::Range<usize>>) {
-    let mut data = Vec::new();
-    let mut slices = Vec::new();
-    for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-        match primitive {
-            Primitive::Mesh(mesh) => {
-                let bytes = bytemuck::cast_slice(&mesh.vertices);
-                let start = data.len();
-                data.extend_from_slice(bytes);
-                slices.push(start..data.len());
-            }
-            Primitive::Callback(_) => {}
-        }
-    }
-    (data, slices)
 }
 
 fn create_vertex_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
@@ -1219,13 +1320,18 @@ impl ScissorRect {
     }
 }
 
-// Look at the feature flag for an explanation.
-#[cfg(not(all(
-    target_arch = "wasm32",
-    not(feature = "fragile-send-sync-non-atomic-wasm"),
-)))]
-#[test]
-fn renderer_impl_send_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
+// Compile-time check that `Renderer` is `Send + Sync`.
+// Deliberately not a `#[test]`: tests never run on wasm, but `cargo check` does.
+// On wasm this only holds with `fragile-send-sync-non-atomic-wasm` and without threads;
+// look at the feature flag for an explanation.
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    all(
+        feature = "fragile-send-sync-non-atomic-wasm",
+        not(target_feature = "atomics")
+    ),
+))]
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Renderer>();
-}
+};
