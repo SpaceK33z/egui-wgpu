@@ -249,6 +249,16 @@ impl RenderState {
                         .await?
                 };
 
+                // In release builds, treat uncaptured wgpu errors as logged
+                // events instead of the default fatal panic: some drivers
+                // refuse staging-buffer handouts (egui#8265), and failing
+                // renders should degrade the UI, not abort the process. Debug
+                // builds keep the loud default so mistakes stay visible.
+                #[cfg(not(debug_assertions))]
+                device.on_uncaptured_error(Arc::new(|error| {
+                    log::warn!("Uncaptured wgpu error (continuing): {error}");
+                }));
+
                 (instance.clone(), adapter, device, queue)
             }
             WgpuSetup::Existing(WgpuSetupExisting {

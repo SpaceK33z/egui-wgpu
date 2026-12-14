@@ -1,7 +1,7 @@
 [package]
 name = "egui-wgpu"
 version = "0.38.0"
-description = "Bindings for using egui natively using the wgpu library"
+description = "Bindings for using egui natively using the wgpu library  (patched: staging-buffer fallback instead of panic)"
 authors = [
   "Nils Hasenbanck <nils@hasenbanck.de>",
   "embotech <opensource@embotech.com>",

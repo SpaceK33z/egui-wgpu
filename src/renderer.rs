@@ -1084,34 +1084,44 @@ impl Renderer {
                 self.index_buffer.buffer = create_index_buffer(device, self.index_buffer.capacity);
             }
 
-            let index_buffer_staging = queue.write_buffer_with(
+            match queue.write_buffer_with(
                 &self.index_buffer.buffer,
                 0,
                 #[expect(clippy::unwrap_used)] // Checked above
                 NonZeroU64::new(required_index_buffer_size).unwrap(),
-            );
-
-            let Some(mut index_buffer_staging) = index_buffer_staging else {
-                panic!(
-                    "Failed to create staging buffer for index data. Index count: {index_count}. Required index buffer size: {required_index_buffer_size}. Actual size {} and capacity: {} (bytes)",
-                    self.index_buffer.buffer.size(),
-                    self.index_buffer.capacity
-                );
-            };
-
-            let mut index_offset = 0;
-            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-                match primitive {
-                    Primitive::Mesh(mesh) => {
-                        let size = mesh.indices.len() * core::mem::size_of::<u32>();
-                        let slice = index_offset..(size + index_offset);
-                        index_buffer_staging
-                            .slice(slice.clone())
-                            .copy_from_slice(bytemuck::cast_slice(&mesh.indices));
-                        self.index_buffer.slices.push(slice);
-                        index_offset += size;
+            ) {
+                Some(mut index_buffer_staging) => {
+                    let mut index_offset = 0;
+                    for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+                        match primitive {
+                            Primitive::Mesh(mesh) => {
+                                let size = mesh.indices.len() * core::mem::size_of::<u32>();
+                                let slice = index_offset..(size + index_offset);
+                                index_buffer_staging
+                                    .slice(slice.clone())
+                                    .copy_from_slice(bytemuck::cast_slice(&mesh.indices));
+                                self.index_buffer.slices.push(slice);
+                                index_offset += size;
+                            }
+                            Primitive::Callback(_) | Primitive::Clear(_) => {}
+                        }
                     }
-                    Primitive::Callback(_) | Primitive::Clear(_) => {}
+                }
+                None => {
+                    // Some drivers refuse the staging handout even when the
+                    // buffer has plenty of capacity (seen on Windows integrated
+                    // GPUs and after device loss, egui#8265). Fall back to a
+                    // plain queue write instead of aborting the process; write
+                    // failures surface through the device's uncaptured-error
+                    // handler, which egui-wgpu installs as a logger.
+                    log::warn!(
+                        "Failed to create staging buffer for index data. Falling back to Queue::write_buffer. Index count: {index_count}. Required index buffer size: {required_index_buffer_size}. Actual size {} and capacity: {} (bytes)",
+                        self.index_buffer.buffer.size(),
+                        self.index_buffer.capacity
+                    );
+                    let (data, slices) = collect_index_data(paint_jobs);
+                    self.index_buffer.slices = slices;
+                    queue.write_buffer(&self.index_buffer.buffer, 0, &data);
                 }
             }
         }
@@ -1130,34 +1140,39 @@ impl Renderer {
                     create_vertex_buffer(device, self.vertex_buffer.capacity);
             }
 
-            let vertex_buffer_staging = queue.write_buffer_with(
+            match queue.write_buffer_with(
                 &self.vertex_buffer.buffer,
                 0,
                 #[expect(clippy::unwrap_used)] // Checked above
                 NonZeroU64::new(required_vertex_buffer_size).unwrap(),
-            );
-
-            let Some(mut vertex_buffer_staging) = vertex_buffer_staging else {
-                panic!(
-                    "Failed to create staging buffer for vertex data. Vertex count: {vertex_count}. Required vertex buffer size: {required_vertex_buffer_size}. Actual size {} and capacity: {} (bytes)",
-                    self.vertex_buffer.buffer.size(),
-                    self.vertex_buffer.capacity
-                );
-            };
-
-            let mut vertex_offset = 0;
-            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-                match primitive {
-                    Primitive::Mesh(mesh) => {
-                        let size = mesh.vertices.len() * core::mem::size_of::<Vertex>();
-                        let slice = vertex_offset..(size + vertex_offset);
-                        vertex_buffer_staging
-                            .slice(slice.clone())
-                            .copy_from_slice(bytemuck::cast_slice(&mesh.vertices));
-                        self.vertex_buffer.slices.push(slice);
-                        vertex_offset += size;
+            ) {
+                Some(mut vertex_buffer_staging) => {
+                    let mut vertex_offset = 0;
+                    for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+                        match primitive {
+                            Primitive::Mesh(mesh) => {
+                                let size = mesh.vertices.len() * core::mem::size_of::<Vertex>();
+                                let slice = vertex_offset..(size + vertex_offset);
+                                vertex_buffer_staging
+                                    .slice(slice.clone())
+                                    .copy_from_slice(bytemuck::cast_slice(&mesh.vertices));
+                                self.vertex_buffer.slices.push(slice);
+                                vertex_offset += size;
+                            }
+                            Primitive::Callback(_) | Primitive::Clear(_) => {}
+                        }
                     }
-                    Primitive::Callback(_) | Primitive::Clear(_) => {}
+                }
+                None => {
+                    // Vertex-data counterpart of the index-data fallback above.
+                    log::warn!(
+                        "Failed to create staging buffer for vertex data. Falling back to Queue::write_buffer. Vertex count: {vertex_count}. Required vertex buffer size: {required_vertex_buffer_size}. Actual size {} and capacity: {} (bytes)",
+                        self.vertex_buffer.buffer.size(),
+                        self.vertex_buffer.capacity
+                    );
+                    let (data, slices) = collect_vertex_data(paint_jobs);
+                    self.vertex_buffer.slices = slices;
+                    queue.write_buffer(&self.vertex_buffer.buffer, 0, &data);
                 }
             }
         }
@@ -1261,6 +1276,44 @@ fn create_sampler(
         address_mode_v: address_mode,
         ..Default::default()
     })
+}
+
+/// Collects all mesh index data into one contiguous payload and records the
+/// per-mesh byte slices the render pass needs. Used as the fallback when
+/// `Queue::write_buffer_with` cannot hand out a staging buffer (egui#8265).
+fn collect_index_data(paint_jobs: &[epaint::ClippedPrimitive]) -> (Vec<u8>, Vec<Range<usize>>) {
+    let mut data = Vec::new();
+    let mut slices = Vec::new();
+    for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+        match primitive {
+            Primitive::Mesh(mesh) => {
+                let bytes = bytemuck::cast_slice(&mesh.indices);
+                let start = data.len();
+                data.extend_from_slice(bytes);
+                slices.push(start..data.len());
+            }
+            Primitive::Callback(_) | Primitive::Clear(_) => {}
+        }
+    }
+    (data, slices)
+}
+
+/// Vertex-data counterpart of [`collect_index_data`].
+fn collect_vertex_data(paint_jobs: &[epaint::ClippedPrimitive]) -> (Vec<u8>, Vec<Range<usize>>) {
+    let mut data = Vec::new();
+    let mut slices = Vec::new();
+    for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+        match primitive {
+            Primitive::Mesh(mesh) => {
+                let bytes = bytemuck::cast_slice(&mesh.vertices);
+                let start = data.len();
+                data.extend_from_slice(bytes);
+                slices.push(start..data.len());
+            }
+            Primitive::Callback(_) | Primitive::Clear(_) => {}
+        }
+    }
+    (data, slices)
 }
 
 fn create_vertex_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
